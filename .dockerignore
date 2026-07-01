@@ -3,4 +3,4 @@
 *
 !worker
 worker/worker
-worker/worker.exe
+worker/*.exe

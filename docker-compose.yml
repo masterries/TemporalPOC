@@ -180,6 +180,7 @@ services:
       - SHARE_DIR=/incoming
       - WATCH_INTERVAL=${WATCH_INTERVAL:-3s}
       - RECONCILE_INTERVAL=${RECONCILE_INTERVAL:-1h}
+      - MAX_CONCURRENT_TRANSFERS=${MAX_CONCURRENT_TRANSFERS:-4}
       - WATCHER_STATE_FILE=/state/watcher-state.json
       # How THIS worker reaches the object store for the direct upload. It holds
       # NO credentials -- it only PUTs to a short-lived presigned URL. On the

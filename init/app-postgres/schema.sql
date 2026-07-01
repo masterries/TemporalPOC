@@ -18,3 +18,9 @@ CREATE TABLE IF NOT EXISTS file_transfers (
     action             text,        -- 'uploaded' | 'archived'
     recorded_at        timestamptz  -- when this row was written
 );
+
+-- Every metadata write looks up MAX(version) for one filename; without this
+-- index that is a sequential scan over the whole (append-only, ever-growing)
+-- history.
+CREATE INDEX IF NOT EXISTS file_transfers_filename_version_idx
+    ON file_transfers (filename, version DESC);

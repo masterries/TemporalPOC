@@ -28,10 +28,13 @@ URL. Temporal only carries references/metadata.
   delete): ArchiveObject (upload) → WriteMetadata.
 - **The watcher** (fileshare `--watch`): recursive walk (subfolders → path keys),
   syncs all files incl. dotfiles, hashes locally so a touch sends nothing, keeps
-  a state file **outside** the share, re-verifies against the **real store** on
-  startup and every `RECONCILE_INTERVAL` (default 1h), retries failures with
-  backoff, archives deletes (guarded by an explicit `os.Stat` so a glitchy
-  listing can't false-archive).
+  a state file **outside** the share, runs up to `MAX_CONCURRENT_TRANSFERS`
+  (default 4) workflows in parallel, re-verifies against the **real store** on
+  startup and every `RECONCILE_INTERVAL` (default 1h) via a single bucket
+  listing, retries failures with backoff, archives deletes (guarded by an
+  explicit `os.Stat` so a glitchy listing can't false-archive). Content identity
+  is the sha256 (a signed metadata header on upload), so same-size edits are
+  caught; a stored object without that metadata is re-uploaded once to gain it.
 
 ## Build / run / verify
 

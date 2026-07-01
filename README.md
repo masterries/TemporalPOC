@@ -81,18 +81,25 @@ holds S3 secrets but never sees the share or DB; the database worker holds only
 
 ```
 1. StatAndHash    (fileshare) → size, sha256, mtime, agent endpoint      [no bytes]
-2. CheckObject    (upload)    → is the object already in the store?  → if yes, skip
-3. MintUploadURL  (upload)    → presigned PUT URL for the agent's endpoint
+2. CheckObject    (upload)    → already stored with this size AND sha256?  → if yes, skip
+3. MintUploadURL  (upload)    → presigned PUT URL; the sha256 is a SIGNED metadata header
 4. UploadToURL    (fileshare) → agent streams the file bytes to the store   ── data plane
-5. VerifyObject   (upload)    → independent central HEAD (existence + size)
+5. VerifyObject   (upload)    → independent central HEAD (existence + size + sha256)
 6. WriteMetadata  (database)  → one row: version, sha256, size, mtime, verified
 ```
 
+Steps 3–4 loop (up to 3 rounds): the presigned URL expires after 10 minutes, so
+a retry that outlives it gets a fresh URL instead of hammering a stale one. The
+long agent activities heartbeat while they stream, so a dead agent is detected
+within ~30s instead of the full activity timeout, and every activity has
+bounded retries — a permanent failure fails the workflow (and fires the
+notification) rather than retrying forever.
+
 `ArchiveWorkflow` (triggered when a file is deleted from the share) runs
-centrally: `ArchiveObject` (upload) copies the object from the active bucket to
-the archive bucket and deletes it from active, then `WriteMetadata` records an
-`archived` event. On any step failure the workflow fires a notification and
-returns the error.
+centrally: `ArchiveObject` (upload) moves the object to the archive bucket with
+a **server-side copy** (no bytes pass through the worker; the sha256 metadata
+travels with the object), then `WriteMetadata` records an `archived` event. On
+any step failure the workflow fires a notification and returns the error.
 
 ### Data plane vs control plane
 
@@ -134,11 +141,13 @@ What it does:
   is on) and a new Postgres row with an incrementing `version`.
 - **Deleted → archived** — a file removed from the share is moved to
   `transfers-archive` and recorded as `archived`.
+- **Parallel** — up to `MAX_CONCURRENT_TRANSFERS` (default 4) transfers/archives
+  run at once, so one large or stuck file does not block the rest of the share.
 - **Self-healing** — on startup **and** every `RECONCILE_INTERVAL` (default 1h),
-  every file is re-verified against the **real object store** (a HEAD, not local
-  state or the DB). Anything missing after a reset/drift is re-uploaded; deletes
-  that happened while offline are archived. Failed uploads are retried with
-  backoff (30s → 5min).
+  every known file is re-verified against the **real object store** with a
+  single bucket listing (not local state or the DB). Anything missing after a
+  reset/drift is re-uploaded; deletes that happened while offline are archived.
+  Failed uploads are retried with backoff (30s → 5min).
 - **State** is kept **outside the share** — a Docker volume (`/state`) for the
   container, or `%AppData%\temporal-file-agent\` for the native Windows agent.
 
@@ -239,6 +248,7 @@ to `.env` to override. Key knobs:
 |---|---|---|
 | `WATCH_INTERVAL` | `3s` | How often the watcher polls the share. |
 | `RECONCILE_INTERVAL` | `1h` | Full re-verification against the store (`0` disables the periodic one; startup always runs). |
+| `MAX_CONCURRENT_TRANSFERS` | `4` | How many transfer/archive workflows the watcher runs at once. |
 | `S3_PUBLIC_ENDPOINT` | `http://minio:9000` (Docker) / `http://localhost:9000` (native) | Where the agent PUTs the bytes; the central presigns for this. |
 | `S3_ACTIVE_BUCKET` / `S3_ARCHIVE_BUCKET` | `transfers-active` / `transfers-archive` | Bucket names. |
 | `NOTIFY_WEBHOOK_URL` | *(empty)* | If set, failed workflows POST `{"text": ...}` (Slack/Teams-compatible); else failures are only logged. |

@@ -31,10 +31,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -61,14 +66,15 @@ const (
 
 // Activity names.
 const (
-	StatAndHashActivityName      = "StatAndHash"
-	CheckObjectActivityName      = "CheckObject"
-	MintUploadURLActivityName    = "MintUploadURL"
-	UploadToURLActivityName      = "UploadToURL"
-	VerifyObjectActivityName     = "VerifyObject"
-	ArchiveObjectActivityName    = "ArchiveObject"
-	WriteMetadataActivityName    = "WriteMetadata"
-	SendNotificationActivityName = "SendNotification"
+	StatAndHashActivityName       = "StatAndHash"
+	CheckObjectActivityName       = "CheckObject"
+	MintUploadURLActivityName     = "MintUploadURL"
+	UploadToURLActivityName       = "UploadToURL"
+	VerifyObjectActivityName      = "VerifyObject"
+	ArchiveObjectActivityName     = "ArchiveObject"
+	WriteMetadataActivityName     = "WriteMetadata"
+	SendNotificationActivityName  = "SendNotification"
+	ListActiveObjectsActivityName = "ListActiveObjects"
 )
 
 // Recorded actions.
@@ -88,6 +94,12 @@ const TemporalNamespace = "default"
 type TransferInput struct {
 	Filename string `json:"filename"`
 	Archive  bool   `json:"archive"`
+	// Hash the watcher already computed, tied to the stat signature it belongs
+	// to. StatAndHash reuses it while the file still matches, so the bytes are
+	// not read a second time. Empty for starter-triggered transfers.
+	KnownSHA256  string `json:"known_sha256,omitempty"`
+	KnownSize    int64  `json:"known_size,omitempty"`
+	KnownModUnix int64  `json:"known_mod_unix,omitempty"`
 }
 
 type ArchiveInput struct {
@@ -112,18 +124,23 @@ type MintInput struct {
 	Bucket        string `json:"bucket"`
 	Key           string `json:"key"`
 	AgentEndpoint string `json:"agent_endpoint"`
+	SHA256        string `json:"sha256"`
 }
 
 type MintResult struct {
 	URL    string `json:"url"`
 	Bucket string `json:"bucket"`
 	Key    string `json:"key"`
+	// Headers the presigner signed (the sha256 object metadata); the agent
+	// must send them verbatim or the store rejects the PUT.
+	Headers map[string]string `json:"headers,omitempty"`
 }
 
 type UploadURLInput struct {
-	Filename     string `json:"filename"`
-	URL          string `json:"url"`
-	ExpectedSize int64  `json:"expected_size"`
+	Filename     string            `json:"filename"`
+	URL          string            `json:"url"`
+	Headers      map[string]string `json:"headers,omitempty"`
+	ExpectedSize int64             `json:"expected_size"`
 }
 
 type UploadDoneResult struct {
@@ -131,9 +148,20 @@ type UploadDoneResult struct {
 }
 
 type VerifyInput struct {
-	Bucket       string `json:"bucket"`
-	Key          string `json:"key"`
-	ExpectedSize int64  `json:"expected_size"`
+	Bucket         string `json:"bucket"`
+	Key            string `json:"key"`
+	ExpectedSize   int64  `json:"expected_size"`
+	ExpectedSHA256 string `json:"expected_sha256"`
+}
+
+// ReconcileInput/ReconcileResult let the watcher confirm its whole known set
+// against the real store with one listing instead of one workflow per file.
+type ReconcileInput struct {
+	Keys []string `json:"keys"`
+}
+
+type ReconcileResult struct {
+	Objects map[string]int64 `json:"objects"` // key -> size in the active bucket
 }
 
 type VerifyResult struct {
@@ -189,8 +217,22 @@ type TransferResult struct {
 // Workflows.
 // ---------------------------------------------------------------------------
 
+// opts returns the base options every activity uses. Retries are explicitly
+// bounded: with Temporal's default unlimited attempts, a permanently failing
+// step would retry forever -- the workflow would never fail, the failure
+// notification would never fire, and a watcher waiting on the result would
+// hang for good.
 func opts(queue string, timeout time.Duration) workflow.ActivityOptions {
-	return workflow.ActivityOptions{TaskQueue: queue, StartToCloseTimeout: timeout}
+	return workflow.ActivityOptions{
+		TaskQueue:           queue,
+		StartToCloseTimeout: timeout,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    time.Second,
+			BackoffCoefficient: 2,
+			MaximumInterval:    time.Minute,
+			MaximumAttempts:    5,
+		},
+	}
 }
 
 // TransferWorkflow: stat+hash on the agent, mint a presigned URL centrally, the
@@ -200,9 +242,12 @@ func TransferWorkflow(ctx workflow.Context, in TransferInput) (TransferResult, e
 	logger := workflow.GetLogger(ctx)
 	logger.Info("TransferWorkflow started", "filename", in.Filename)
 
-	// 1) Agent: metadata + local hash (no bytes).
+	// 1) Agent: metadata + local hash (no bytes). Heartbeats bound how long a
+	// dead agent goes unnoticed.
 	var meta StatResult
-	c1 := workflow.WithActivityOptions(ctx, opts(FileshareTaskQueue, 10*time.Minute))
+	o1 := opts(FileshareTaskQueue, 10*time.Minute)
+	o1.HeartbeatTimeout = 30 * time.Second
+	c1 := workflow.WithActivityOptions(ctx, o1)
 	if err := workflow.ExecuteActivity(c1, StatAndHashActivityName, in).Get(c1, &meta); err != nil {
 		notifyFailure(ctx, in.Filename, "stat", err)
 		return TransferResult{}, fmt.Errorf("stat step: %w", err)
@@ -210,14 +255,15 @@ func TransferWorkflow(ctx workflow.Context, in TransferInput) (TransferResult, e
 	bucket := activeBucketName(in.Archive)
 	key := in.Filename
 
-	// Skip only if the object is ALREADY in the store. This checks the real
-	// bucket (not local state, not the DB), so a missing/wiped object is
-	// re-uploaded even if the watcher previously marked it done -- robust
-	// against state drift after a reset. A changed file has a different size,
-	// so it is re-uploaded too.
+	// Skip only if the object is ALREADY in the store with the same size AND
+	// content hash (the sha256 metadata attached at upload time). This checks
+	// the real bucket (not local state, not the DB), so a missing/wiped object
+	// is re-uploaded even if the watcher previously marked it done -- robust
+	// against state drift after a reset -- and a changed file is re-uploaded
+	// even when its size is identical.
 	var chk CheckResult
 	cchk := workflow.WithActivityOptions(ctx, opts(UploadTaskQueue, 30*time.Second))
-	if err := workflow.ExecuteActivity(cchk, CheckObjectActivityName, VerifyInput{Bucket: bucket, Key: key, ExpectedSize: meta.SizeBytes}).Get(cchk, &chk); err != nil {
+	if err := workflow.ExecuteActivity(cchk, CheckObjectActivityName, VerifyInput{Bucket: bucket, Key: key, ExpectedSize: meta.SizeBytes, ExpectedSHA256: meta.SHA256}).Get(cchk, &chk); err != nil {
 		notifyFailure(ctx, in.Filename, "check", err)
 		return TransferResult{}, fmt.Errorf("check step: %w", err)
 	}
@@ -226,26 +272,39 @@ func TransferWorkflow(ctx workflow.Context, in TransferInput) (TransferResult, e
 		return TransferResult{Filename: in.Filename, Action: ActionAlreadyPresent, Bucket: bucket, Key: key, SHA256: meta.SHA256, Verified: true}, nil
 	}
 
-	// 2) Central: mint a presigned PUT URL for the agent's endpoint.
-	var mint MintResult
-	c2 := workflow.WithActivityOptions(ctx, opts(UploadTaskQueue, 30*time.Second))
-	if err := workflow.ExecuteActivity(c2, MintUploadURLActivityName, MintInput{Bucket: bucket, Key: key, AgentEndpoint: meta.AgentEndpoint}).Get(c2, &mint); err != nil {
-		notifyFailure(ctx, in.Filename, "mint-url", err)
-		return TransferResult{}, fmt.Errorf("mint url step: %w", err)
-	}
-
-	// 3) Agent: upload the bytes DIRECTLY to the object store (data plane).
+	// 2+3) Central mints a presigned PUT URL, then the agent uploads the bytes
+	// DIRECTLY to the object store (data plane). Minting sits inside the loop
+	// because the URL expires after 10 minutes: a retry that outlives it must
+	// get a fresh one, not hammer the stale URL.
 	var done UploadDoneResult
-	c3 := workflow.WithActivityOptions(ctx, opts(FileshareTaskQueue, 60*time.Minute))
-	if err := workflow.ExecuteActivity(c3, UploadToURLActivityName, UploadURLInput{Filename: in.Filename, URL: mint.URL, ExpectedSize: meta.SizeBytes}).Get(c3, &done); err != nil {
-		notifyFailure(ctx, in.Filename, "upload", err)
-		return TransferResult{}, fmt.Errorf("upload step: %w", err)
+	const uploadRounds = 3
+	for round := 1; ; round++ {
+		var mint MintResult
+		c2 := workflow.WithActivityOptions(ctx, opts(UploadTaskQueue, 30*time.Second))
+		if err := workflow.ExecuteActivity(c2, MintUploadURLActivityName, MintInput{Bucket: bucket, Key: key, AgentEndpoint: meta.AgentEndpoint, SHA256: meta.SHA256}).Get(c2, &mint); err != nil {
+			notifyFailure(ctx, in.Filename, "mint-url", err)
+			return TransferResult{}, fmt.Errorf("mint url step: %w", err)
+		}
+
+		o3 := opts(FileshareTaskQueue, 60*time.Minute)
+		o3.HeartbeatTimeout = 30 * time.Second
+		o3.RetryPolicy.MaximumAttempts = 2 // further attempts get a fresh URL from the next round
+		c3 := workflow.WithActivityOptions(ctx, o3)
+		err := workflow.ExecuteActivity(c3, UploadToURLActivityName, UploadURLInput{Filename: in.Filename, URL: mint.URL, Headers: mint.Headers, ExpectedSize: meta.SizeBytes}).Get(c3, &done)
+		if err == nil {
+			break
+		}
+		if round == uploadRounds {
+			notifyFailure(ctx, in.Filename, "upload", err)
+			return TransferResult{}, fmt.Errorf("upload step: %w", err)
+		}
+		logger.Info("upload round failed, re-minting URL", "round", round, "error", err)
 	}
 
-	// 4) Central: independently verify the stored object.
+	// 4) Central: independently verify the stored object (size and hash).
 	var ver VerifyResult
 	c4 := workflow.WithActivityOptions(ctx, opts(UploadTaskQueue, 5*time.Minute))
-	if err := workflow.ExecuteActivity(c4, VerifyObjectActivityName, VerifyInput{Bucket: bucket, Key: key, ExpectedSize: meta.SizeBytes}).Get(c4, &ver); err != nil {
+	if err := workflow.ExecuteActivity(c4, VerifyObjectActivityName, VerifyInput{Bucket: bucket, Key: key, ExpectedSize: meta.SizeBytes, ExpectedSHA256: meta.SHA256}).Get(c4, &ver); err != nil {
 		notifyFailure(ctx, in.Filename, "verify", err)
 		return TransferResult{}, fmt.Errorf("verify step: %w", err)
 	}
@@ -306,6 +365,23 @@ func ArchiveWorkflow(ctx workflow.Context, in ArchiveInput) (TransferResult, err
 	}, nil
 }
 
+// ReconcileWorkflow returns the size of every requested key currently in the
+// active bucket, so the watcher can confirm its whole known set with a single
+// store listing. Only names and sizes travel through Temporal (the payload
+// limit caps this at roughly tens of thousands of keys -- plenty here).
+func ReconcileWorkflow(ctx workflow.Context, in ReconcileInput) (ReconcileResult, error) {
+	ao := opts(UploadTaskQueue, time.Minute)
+	// Bound the whole step so a watcher that reconciles before the upload
+	// worker is up gets an error (and carries on) instead of waiting forever.
+	ao.ScheduleToCloseTimeout = 2 * time.Minute
+	c := workflow.WithActivityOptions(ctx, ao)
+	var out ReconcileResult
+	if err := workflow.ExecuteActivity(c, ListActiveObjectsActivityName, in).Get(c, &out); err != nil {
+		return ReconcileResult{}, fmt.Errorf("list step: %w", err)
+	}
+	return out, nil
+}
+
 func activeBucketName(archive bool) string {
 	if archive {
 		return getenv("S3_ARCHIVE_BUCKET", "transfers-archive")
@@ -334,17 +410,33 @@ type fileshareActivities struct {
 }
 
 // StatAndHash returns file metadata + local SHA256 (streamed, any size). No
-// bytes are returned.
+// bytes are returned. When the caller already hashed the file (the watcher
+// does) and the stat signature still matches, the hash is reused instead of
+// reading every byte again.
 func (a *fileshareActivities) StatAndHash(ctx context.Context, in TransferInput) (StatResult, error) {
 	logger := activity.GetLogger(ctx)
 	path := filepath.Join(a.shareDir, in.Filename)
 	info, err := os.Stat(path)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// Retrying cannot bring the file back: fail fast so the workflow
+			// fails and the watcher's own backoff takes over.
+			return StatResult{}, temporal.NewNonRetryableApplicationError(
+				fmt.Sprintf("stat %s: file missing", path), "FileNotFound", err)
+		}
 		return StatResult{}, fmt.Errorf("stat %s: %w", path, err)
 	}
-	sha, err := hashFile(path)
-	if err != nil {
-		return StatResult{}, fmt.Errorf("hash %s: %w", path, err)
+	sha := in.KnownSHA256
+	if sha == "" || info.Size() != in.KnownSize || info.ModTime().Unix() != in.KnownModUnix {
+		f, err := os.Open(path)
+		if err != nil {
+			return StatResult{}, fmt.Errorf("open %s: %w", path, err)
+		}
+		defer f.Close()
+		// Heartbeat while hashing so a dead agent is detected quickly.
+		if sha, err = hashFrom(&heartbeatReader{ctx: ctx, r: f}); err != nil {
+			return StatResult{}, fmt.Errorf("hash %s: %w", path, err)
+		}
 	}
 	logger.Info("stat+hash", "file", in.Filename, "size", info.Size(), "sha256", sha)
 	return StatResult{
@@ -360,13 +452,31 @@ func (a *fileshareActivities) UploadToURL(ctx context.Context, in UploadURLInput
 	path := filepath.Join(a.shareDir, in.Filename)
 	f, err := os.Open(path)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return UploadDoneResult{}, temporal.NewNonRetryableApplicationError(
+				fmt.Sprintf("open %s: file missing", path), "FileNotFound", err)
+		}
 		return UploadDoneResult{}, fmt.Errorf("open %s: %w", path, err)
 	}
 	defer f.Close()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, in.URL, f)
+	// Heartbeat while streaming so a mid-upload death is detected within the
+	// HeartbeatTimeout instead of the full StartToCloseTimeout. Zero-byte files
+	// need http.NoBody: a plain reader with ContentLength 0 means "length
+	// unknown" to net/http, which then sends chunked encoding and the store
+	// rejects the PUT with 411 MissingContentLength.
+	var body io.Reader = &heartbeatReader{ctx: ctx, r: f}
+	if in.ExpectedSize == 0 {
+		body = http.NoBody
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, in.URL, body)
 	if err != nil {
 		return UploadDoneResult{}, err
+	}
+	// Headers the presigner signed (the sha256 object metadata); the store
+	// rejects the PUT without them.
+	for k, v := range in.Headers {
+		req.Header.Set(k, v)
 	}
 	req.ContentLength = in.ExpectedSize // fixed-length streaming PUT
 	resp, err := http.DefaultClient.Do(req)
@@ -376,7 +486,13 @@ func (a *fileshareActivities) UploadToURL(ctx context.Context, in UploadURLInput
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return UploadDoneResult{}, fmt.Errorf("object store returned %d: %s", resp.StatusCode, string(body))
+		err := fmt.Errorf("object store returned %d: %s", resp.StatusCode, string(body))
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			// Expired or invalid URL: retrying the same URL cannot succeed.
+			// Fail the attempt so the workflow re-mints and starts a new round.
+			return UploadDoneResult{}, temporal.NewNonRetryableApplicationError(err.Error(), "UploadRejected", err)
+		}
+		return UploadDoneResult{}, err
 	}
 	logger.Info("uploaded directly to object store", "file", in.Filename, "bytes", in.ExpectedSize)
 	return UploadDoneResult{BytesSent: in.ExpectedSize}, nil
@@ -394,30 +510,40 @@ type uploadActivities struct {
 	archiveBucket    string
 }
 
-// MintUploadURL presigns a PUT for the endpoint the agent will use.
+// MintUploadURL presigns a PUT for the endpoint the agent will use. The file's
+// sha256 rides along as SIGNED object metadata: the agent cannot omit or alter
+// it, and CheckObject/VerifyObject use it to compare content, not just size.
 func (a *uploadActivities) MintUploadURL(ctx context.Context, in MintInput) (MintResult, error) {
 	logger := activity.GetLogger(ctx)
 	cl := s3ClientFor(a.cfg, in.AgentEndpoint)
 	ps := s3.NewPresignClient(cl)
 	pr, err := ps.PresignPutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(in.Bucket), Key: aws.String(in.Key),
+		Metadata: map[string]string{"sha256": in.SHA256},
 	}, func(o *s3.PresignOptions) { o.Expires = 10 * time.Minute })
 	if err != nil {
 		return MintResult{}, fmt.Errorf("presign put %s/%s: %w", in.Bucket, in.Key, err)
 	}
+	headers := map[string]string{}
+	for k, vs := range pr.SignedHeader {
+		if len(vs) > 0 && !strings.EqualFold(k, "host") {
+			headers[k] = vs[0]
+		}
+	}
 	logger.Info("minted presigned PUT url", "bucket", in.Bucket, "key", in.Key, "endpoint", in.AgentEndpoint)
-	return MintResult{URL: pr.URL, Bucket: in.Bucket, Key: in.Key}, nil
+	return MintResult{URL: pr.URL, Bucket: in.Bucket, Key: in.Key, Headers: headers}, nil
 }
 
 // CheckObject reports whether the object is already in the store with the
-// expected size (a real store lookup, so it detects wiped/missing objects and
-// changed files regardless of local state or the DB).
+// expected size AND content hash (a real store lookup, so it detects
+// wiped/missing objects and changed files -- including same-size edits --
+// regardless of local state or the DB). Objects uploaded before hashes were
+// attached as metadata count as absent, so they are re-uploaded once and gain
+// the metadata.
 func (a *uploadActivities) CheckObject(ctx context.Context, in VerifyInput) (CheckResult, error) {
 	head, err := a.internal.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(in.Bucket), Key: aws.String(in.Key)})
 	if err != nil {
-		var nf *types.NotFound
-		var nsk *types.NoSuchKey
-		if errors.As(err, &nf) || errors.As(err, &nsk) {
+		if isNotFound(err) {
 			return CheckResult{Exists: false}, nil
 		}
 		return CheckResult{}, fmt.Errorf("head %s/%s: %w", in.Bucket, in.Key, err)
@@ -426,11 +552,12 @@ func (a *uploadActivities) CheckObject(ctx context.Context, in VerifyInput) (Che
 	if head.ContentLength != nil {
 		size = *head.ContentLength
 	}
-	return CheckResult{Exists: size == in.ExpectedSize}, nil
+	sha := metadataSHA256(head.Metadata)
+	return CheckResult{Exists: size == in.ExpectedSize && sha != "" && strings.EqualFold(sha, in.ExpectedSHA256)}, nil
 }
 
-// VerifyObject confirms the object exists with the expected size (independent
-// central check) and returns its version id.
+// VerifyObject confirms the object exists with the expected size and content
+// hash (independent central check) and returns its version id.
 func (a *uploadActivities) VerifyObject(ctx context.Context, in VerifyInput) (VerifyResult, error) {
 	logger := activity.GetLogger(ctx)
 	head, err := a.internal.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(in.Bucket), Key: aws.String(in.Key)})
@@ -446,6 +573,11 @@ func (a *uploadActivities) VerifyObject(ctx context.Context, in VerifyInput) (Ve
 			fmt.Sprintf("stored size mismatch for %s/%s: expected %d got %d", in.Bucket, in.Key, in.ExpectedSize, size),
 			"SizeMismatch", nil)
 	}
+	if sha := metadataSHA256(head.Metadata); !strings.EqualFold(sha, in.ExpectedSHA256) {
+		return VerifyResult{}, temporal.NewNonRetryableApplicationError(
+			fmt.Sprintf("stored hash mismatch for %s/%s: expected %s got %q", in.Bucket, in.Key, in.ExpectedSHA256, sha),
+			"HashMismatch", nil)
+	}
 	versionID := ""
 	if head.VersionId != nil {
 		versionID = *head.VersionId
@@ -454,49 +586,83 @@ func (a *uploadActivities) VerifyObject(ctx context.Context, in VerifyInput) (Ve
 	return VerifyResult{VersionID: versionID, Verified: true}, nil
 }
 
-// ArchiveObject moves an object from the active bucket to the archive bucket.
+// ArchiveObject moves an object from the active bucket to the archive bucket
+// with a SERVER-SIDE copy: the bytes move inside the object store and are
+// never buffered in (or even streamed through) this worker, so memory use is
+// constant regardless of object size. Single-call CopyObject covers objects
+// up to 5 GiB; beyond that S3 requires multipart UploadPartCopy, which this
+// POC does not implement.
 func (a *uploadActivities) ArchiveObject(ctx context.Context, in ArchiveInput) (ArchiveResult, error) {
 	logger := activity.GetLogger(ctx)
 	key := in.Filename
 
-	data, err := a.getObjectBytes(ctx, a.activeBucket, key)
+	head, err := a.internal.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(a.activeBucket), Key: aws.String(key)})
 	if err != nil {
-		var nsk *types.NoSuchKey
-		if errors.As(err, &nsk) {
+		if isNotFound(err) {
 			return ArchiveResult{Found: false, Filename: in.Filename}, nil
 		}
-		return ArchiveResult{}, fmt.Errorf("get %s/%s: %w", a.activeBucket, key, err)
+		return ArchiveResult{}, fmt.Errorf("head %s/%s: %w", a.activeBucket, key, err)
 	}
 
-	out, err := a.internal.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(a.archiveBucket), Key: aws.String(key), Body: bytes.NewReader(data),
+	out, err := a.internal.CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket: aws.String(a.archiveBucket), Key: aws.String(key),
+		CopySource: aws.String(url.PathEscape(a.activeBucket + "/" + key)),
 	})
 	if err != nil {
-		return ArchiveResult{}, fmt.Errorf("put %s/%s: %w", a.archiveBucket, key, err)
+		return ArchiveResult{}, fmt.Errorf("copy %s/%s -> %s: %w", a.activeBucket, key, a.archiveBucket, err)
 	}
-	versionID := ""
-	if out.VersionId != nil {
-		versionID = *out.VersionId
+
+	sha := metadataSHA256(head.Metadata)
+	if sha == "" {
+		// Legacy object uploaded before hashes were attached as metadata:
+		// stream it once through the hasher (constant memory, no buffering).
+		if sha, err = a.hashStoredObject(ctx, a.activeBucket, key); err != nil {
+			return ArchiveResult{}, fmt.Errorf("hash %s/%s: %w", a.activeBucket, key, err)
+		}
 	}
 	if _, err := a.internal.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(a.activeBucket), Key: aws.String(key)}); err != nil {
 		return ArchiveResult{}, fmt.Errorf("delete %s/%s: %w", a.activeBucket, key, err)
 	}
 
-	sum := sha256.Sum256(data)
 	logger.Info("archived object", "to", a.archiveBucket, "key", key)
 	return ArchiveResult{
 		Found: true, Filename: in.Filename, Bucket: a.archiveBucket, Key: key,
-		VersionID: versionID, SizeBytes: int64(len(data)), SHA256: hex.EncodeToString(sum[:]),
+		VersionID: aws.ToString(out.VersionId), SizeBytes: aws.ToInt64(head.ContentLength), SHA256: sha,
 	}, nil
 }
 
-func (a *uploadActivities) getObjectBytes(ctx context.Context, bucket, key string) ([]byte, error) {
+func (a *uploadActivities) hashStoredObject(ctx context.Context, bucket, key string) (string, error) {
 	obj, err := a.internal.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	defer obj.Body.Close()
-	return io.ReadAll(obj.Body)
+	return hashFrom(obj.Body)
+}
+
+// ListActiveObjects returns key -> size for the requested keys (all keys when
+// none are given) from a paginated listing of the active bucket. One call
+// replaces a per-file store check during reconciliation.
+func (a *uploadActivities) ListActiveObjects(ctx context.Context, in ReconcileInput) (ReconcileResult, error) {
+	want := make(map[string]bool, len(in.Keys))
+	for _, k := range in.Keys {
+		want[k] = true
+	}
+	out := ReconcileResult{Objects: map[string]int64{}}
+	p := s3.NewListObjectsV2Paginator(a.internal, &s3.ListObjectsV2Input{Bucket: aws.String(a.activeBucket)})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return ReconcileResult{}, fmt.Errorf("list %s: %w", a.activeBucket, err)
+		}
+		for _, obj := range page.Contents {
+			key := aws.ToString(obj.Key)
+			if len(want) == 0 || want[key] {
+				out.Objects[key] = aws.ToInt64(obj.Size)
+			}
+		}
+	}
+	return out, nil
 }
 
 type notifyActivities struct {
@@ -541,6 +707,13 @@ func (a *databaseActivities) WriteMetadata(ctx context.Context, in MetaInput) (M
 		return MetadataResult{}, fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback()
+
+	// Serialize version assignment per filename: without this, two concurrent
+	// workflows for the same file (parallel watcher slots, or a manual starter
+	// racing the watcher) could read the same MAX and mint duplicate versions.
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, in.Filename); err != nil {
+		return MetadataResult{}, fmt.Errorf("lock filename: %w", err)
+	}
 
 	var cur int
 	if err := tx.QueryRowContext(ctx,
@@ -682,6 +855,7 @@ func runUploadWorker(c client.Client) {
 	w.RegisterActivityWithOptions(upload.MintUploadURL, activity.RegisterOptions{Name: MintUploadURLActivityName})
 	w.RegisterActivityWithOptions(upload.VerifyObject, activity.RegisterOptions{Name: VerifyObjectActivityName})
 	w.RegisterActivityWithOptions(upload.ArchiveObject, activity.RegisterOptions{Name: ArchiveObjectActivityName})
+	w.RegisterActivityWithOptions(upload.ListActiveObjects, activity.RegisterOptions{Name: ListActiveObjectsActivityName})
 	w.RegisterActivityWithOptions(notify.SendNotification, activity.RegisterOptions{Name: SendNotificationActivityName})
 
 	log.Printf("upload worker polling %q (active=%s archive=%s notify=%v)",
@@ -727,6 +901,7 @@ func runOrchestratorWorker(c client.Client) {
 	w := worker.New(c, OrchestrationTaskQueue, worker.Options{})
 	w.RegisterWorkflow(TransferWorkflow)
 	w.RegisterWorkflow(ArchiveWorkflow)
+	w.RegisterWorkflow(ReconcileWorkflow)
 
 	log.Printf("orchestrator worker polling %q", OrchestrationTaskQueue)
 	if err := w.Run(worker.InterruptCh()); err != nil {
@@ -761,8 +936,8 @@ type watchEntry struct {
 	ModUnix       int64  `json:"mod_unix"`
 	Size          int64  `json:"size"`
 	SHA256        string `json:"sha256"`
-	Uploaded      bool   `json:"uploaded"`                 // confirmed present centrally
-	FailCount     int    `json:"fail_count,omitempty"`     // consecutive failures
+	Uploaded      bool   `json:"uploaded"`             // confirmed present centrally
+	FailCount     int    `json:"fail_count,omitempty"` // consecutive failures
 	NextRetryUnix int64  `json:"next_retry_unix,omitempty"`
 }
 
@@ -770,19 +945,46 @@ type watchState struct {
 	Files map[string]watchEntry `json:"files"`
 }
 
+// syncWatcher runs the share-to-store sync loop. Transfers and archives run
+// on a bounded pool of goroutines (MAX_CONCURRENT_TRANSFERS) so one large or
+// stuck file cannot stall the rest of the share. state is guarded by mu;
+// inFlight prevents a second workflow for a file whose first is still running.
+type syncWatcher struct {
+	c         client.Client
+	shareDir  string
+	stateFile string
+	sem       chan struct{} // bounds concurrently running transfer/archive workflows
+
+	mu       sync.Mutex
+	state    *watchState
+	inFlight map[string]bool
+}
+
 func runSyncWatcher(ctx context.Context, c client.Client, shareDir, stateFile string, interval time.Duration) {
-	state := loadWatchState(stateFile)
-	log.Printf("sync watcher started: polling %s every %s (state=%s, %d known files)",
-		shareDir, interval, stateFile, len(state.Files))
+	maxConc, err := strconv.Atoi(getenv("MAX_CONCURRENT_TRANSFERS", "4"))
+	if err != nil || maxConc < 1 {
+		maxConc = 4
+	}
+	w := &syncWatcher{
+		c: c, shareDir: shareDir, stateFile: stateFile,
+		sem:      make(chan struct{}, maxConc),
+		state:    loadWatchState(stateFile),
+		inFlight: map[string]bool{},
+	}
+	log.Printf("sync watcher started: polling %s every %s (state=%s, %d known files, %d concurrent transfers)",
+		shareDir, interval, stateFile, len(w.state.Files), maxConc)
+
+	// Startup re-verification: one store listing confirms every known file,
+	// instead of a workflow (plus two full re-hashes) per file.
+	w.reconcile(ctx)
 
 	poll := time.NewTicker(interval)
 	defer poll.Stop()
 
-	// Periodic full reconciliation: mark every known file for re-verification so
-	// the following polls re-check each one against the real store (catches
-	// objects deleted from the bucket while running, or any drift). Startup
-	// re-verification always happens; set RECONCILE_INTERVAL=0 to disable the
-	// periodic one.
+	// Periodic reconciliation re-checks every known file against the real
+	// store (catches objects deleted from the bucket while running, or any
+	// drift). Startup re-verification always happens; set RECONCILE_INTERVAL=0
+	// to disable the periodic one.
 	var reconcileC <-chan time.Time
 	if d, err := time.ParseDuration(getenv("RECONCILE_INTERVAL", "1h")); err == nil && d > 0 {
 		rt := time.NewTicker(d)
@@ -796,32 +998,72 @@ func runSyncWatcher(ctx context.Context, c client.Client, shareDir, stateFile st
 		case <-ctx.Done():
 			return
 		case <-poll.C:
-			syncOnce(ctx, c, shareDir, stateFile, state)
+			w.syncOnce(ctx)
 		case <-reconcileC:
-			log.Printf("reconcile: re-verifying all %d known files against the store", len(state.Files))
-			for name, e := range state.Files {
-				e.Uploaded = false
-				state.Files[name] = e
-			}
-			saveWatchState(stateFile, state)
+			w.reconcile(ctx)
 		}
 	}
 }
 
-func syncOnce(ctx context.Context, c client.Client, shareDir, stateFile string, state *watchState) {
+// reconcile confirms every known file against the real store with a single
+// listing (presence + size, the same signal CheckObject keys on) and sets
+// Uploaded accordingly; anything missing or mismatched goes back through the
+// normal transfer path, whose CheckObject also compares the content hash.
+func (w *syncWatcher) reconcile(ctx context.Context) {
+	w.mu.Lock()
+	keys := make([]string, 0, len(w.state.Files))
+	for name := range w.state.Files {
+		keys = append(keys, name)
+	}
+	w.mu.Unlock()
+	if len(keys) == 0 {
+		return
+	}
+
+	stored, err := runReconcile(ctx, w.c, keys)
+	if err != nil {
+		// Keep the current flags: files not marked Uploaded still verify
+		// against the store through the per-file transfer path.
+		log.Printf("watch: reconcile failed: %v", err)
+		return
+	}
+
+	confirmed, toSync := 0, 0
+	w.mu.Lock()
+	for name, e := range w.state.Files {
+		if w.inFlight[name] {
+			continue
+		}
+		size, ok := stored[name]
+		if ok && size == e.Size {
+			confirmed++
+			e.Uploaded = true
+			e.FailCount, e.NextRetryUnix = 0, 0
+		} else {
+			toSync++
+			e.Uploaded = false
+		}
+		w.state.Files[name] = e
+	}
+	saveWatchState(w.stateFile, w.state)
+	w.mu.Unlock()
+	log.Printf("watch: reconcile: %d/%d known files confirmed in store, %d to re-sync", confirmed, len(keys), toSync)
+}
+
+func (w *syncWatcher) syncOnce(ctx context.Context) {
 	// Collect every file recursively (subfolders included). The key is the path
 	// relative to the share with forward slashes, so it doubles as the object
 	// key and preserves the folder structure in the bucket. Directories and the
 	// watcher's own state file are skipped.
 	present := map[string]os.FileInfo{}
-	if err := filepath.WalkDir(shareDir, func(path string, d os.DirEntry, err error) error {
+	if err := filepath.WalkDir(w.shareDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil // skip an unreadable entry, keep walking
 		}
-		if d.IsDir() || path == stateFile || path == stateFile+".tmp" {
+		if d.IsDir() || path == w.stateFile || path == w.stateFile+".tmp" {
 			return nil
 		}
-		rel, err := filepath.Rel(shareDir, path)
+		rel, err := filepath.Rel(w.shareDir, path)
 		if err != nil {
 			return nil
 		}
@@ -832,98 +1074,161 @@ func syncOnce(ctx context.Context, c client.Client, shareDir, stateFile string, 
 		present[filepath.ToSlash(rel)] = info
 		return nil
 	}); err != nil {
-		log.Printf("watch: walk %s: %v", shareDir, err)
+		log.Printf("watch: walk %s: %v", w.shareDir, err)
 		return
 	}
 
+	now := time.Now()
 	for name, info := range present {
-		if time.Since(info.ModTime()) < time.Second {
+		if now.Sub(info.ModTime()) < time.Second {
 			continue // still being written
 		}
-		prev, known := state.Files[name]
+		w.mu.Lock()
+		if w.inFlight[name] {
+			w.mu.Unlock()
+			continue // a transfer or archive for this file is already running
+		}
+		prev, known := w.state.Files[name]
 		sigSame := known && prev.ModUnix == info.ModTime().Unix() && prev.Size == info.Size()
-
 		if sigSame && prev.Uploaded {
+			w.mu.Unlock()
 			continue // unchanged and already confirmed
 		}
-		if sigSame && !prev.Uploaded && prev.NextRetryUnix > time.Now().Unix() {
+		if sigSame && !prev.Uploaded && prev.NextRetryUnix > now.Unix() {
+			w.mu.Unlock()
 			continue // failed recently, honour the backoff
 		}
-
-		path := filepath.Join(shareDir, filepath.FromSlash(name))
-		sha, err := hashFile(path)
-		if err != nil {
-			log.Printf("watch: hash %s: %v", name, err)
-			continue
-		}
-		if known && prev.Uploaded && sha == prev.SHA256 {
-			state.Files[name] = watchEntry{ModUnix: info.ModTime().Unix(), Size: info.Size(), SHA256: sha, Uploaded: true}
-			saveWatchState(stateFile, state)
-			continue
-		}
-
-		res, err := runTransfer(ctx, c, name, info)
-		if err != nil {
-			fails := prev.FailCount + 1
-			backoff := time.Duration(30*minInt(fails, 10)) * time.Second // 30s..5min
-			log.Printf("watch: transfer %s failed (attempt %d, retry in %s): %v", name, fails, backoff, err)
-			state.Files[name] = watchEntry{
-				ModUnix: info.ModTime().Unix(), Size: info.Size(), SHA256: sha,
-				Uploaded: false, FailCount: fails, NextRetryUnix: time.Now().Add(backoff).Unix(),
-			}
-			saveWatchState(stateFile, state)
-			continue
-		}
-		switch res.Action {
-		case ActionUploaded:
-			log.Printf("watch: %s -> version %d in %s (verified=%v)", name, res.Version, res.Bucket, res.Verified)
-		case ActionAlreadyPresent:
-			log.Printf("watch: %s already present centrally", name)
-		}
-		state.Files[name] = watchEntry{ModUnix: info.ModTime().Unix(), Size: info.Size(), SHA256: sha, Uploaded: true}
-		saveWatchState(stateFile, state)
+		w.inFlight[name] = true
+		w.mu.Unlock()
+		go w.transferOne(ctx, name, info, prev)
 	}
 
 	// Guard against a transient/partial walk (mount hiccup, first scan after a
 	// restart): if it returned nothing but we expected files, do NOT archive.
-	if len(present) == 0 && len(state.Files) > 0 {
-		log.Printf("watch: empty listing but %d known files -- skipping deletion check this tick", len(state.Files))
+	w.mu.Lock()
+	if len(present) == 0 && len(w.state.Files) > 0 {
+		known := len(w.state.Files)
+		w.mu.Unlock()
+		log.Printf("watch: empty listing but %d known files -- skipping deletion check this tick", known)
 		return
 	}
-
-	var deleted []string
-	for name := range state.Files {
-		if _, ok := present[name]; ok {
+	var missing []string
+	for name := range w.state.Files {
+		if w.inFlight[name] {
 			continue
 		}
+		if _, ok := present[name]; !ok {
+			missing = append(missing, name)
+		}
+	}
+	w.mu.Unlock()
+
+	for _, name := range missing {
 		// Confirm the file is really gone with an explicit stat, so a file merely
 		// missing from a glitchy listing is not falsely archived.
-		if _, err := os.Stat(filepath.Join(shareDir, filepath.FromSlash(name))); err == nil {
+		if _, err := os.Stat(filepath.Join(w.shareDir, filepath.FromSlash(name))); err == nil {
 			continue // still there
 		}
-		deleted = append(deleted, name)
-	}
-	for _, name := range deleted {
-		res, err := runArchive(ctx, c, name)
-		if err != nil {
-			log.Printf("watch: archive %s failed: %v (will retry)", name, err)
+		w.mu.Lock()
+		if w.inFlight[name] {
+			w.mu.Unlock()
 			continue
 		}
-		if res.Action == ActionArchived {
-			log.Printf("watch: %s deleted from share -> archived to %s", name, res.Bucket)
-		} else {
-			log.Printf("watch: %s deleted from share (no object to archive)", name)
-		}
-		delete(state.Files, name)
-		saveWatchState(stateFile, state)
+		w.inFlight[name] = true
+		w.mu.Unlock()
+		go w.archiveOne(ctx, name)
 	}
 }
 
-func runTransfer(ctx context.Context, c client.Client, name string, info os.FileInfo) (TransferResult, error) {
+// transferOne hashes one file and runs its TransferWorkflow on a pool slot.
+func (w *syncWatcher) transferOne(ctx context.Context, name string, info os.FileInfo, prev watchEntry) {
+	defer w.clearInFlight(name)
+	select {
+	case w.sem <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	defer func() { <-w.sem }()
+
+	path := filepath.Join(w.shareDir, filepath.FromSlash(name))
+	sha, err := hashFile(path)
+	if err != nil {
+		log.Printf("watch: hash %s: %v", name, err)
+		return
+	}
+	entry := watchEntry{ModUnix: info.ModTime().Unix(), Size: info.Size(), SHA256: sha, Uploaded: true}
+	if prev.Uploaded && sha == prev.SHA256 {
+		w.setState(name, entry) // touched but content unchanged: nothing to send
+		return
+	}
+
+	res, err := runTransfer(ctx, w.c, name, info, sha)
+	if err != nil {
+		fails := prev.FailCount + 1
+		backoff := time.Duration(30*minInt(fails, 10)) * time.Second // 30s..5min
+		log.Printf("watch: transfer %s failed (attempt %d, retry in %s): %v", name, fails, backoff, err)
+		entry.Uploaded = false
+		entry.FailCount = fails
+		entry.NextRetryUnix = time.Now().Add(backoff).Unix()
+		w.setState(name, entry)
+		return
+	}
+	switch res.Action {
+	case ActionUploaded:
+		log.Printf("watch: %s -> version %d in %s (verified=%v)", name, res.Version, res.Bucket, res.Verified)
+	case ActionAlreadyPresent:
+		log.Printf("watch: %s already present centrally", name)
+	}
+	w.setState(name, entry)
+}
+
+// archiveOne runs the ArchiveWorkflow for a file confirmed gone from the share.
+func (w *syncWatcher) archiveOne(ctx context.Context, name string) {
+	defer w.clearInFlight(name)
+	select {
+	case w.sem <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	defer func() { <-w.sem }()
+
+	res, err := runArchive(ctx, w.c, name)
+	if err != nil {
+		log.Printf("watch: archive %s failed: %v (will retry)", name, err)
+		return
+	}
+	if res.Action == ActionArchived {
+		log.Printf("watch: %s deleted from share -> archived to %s", name, res.Bucket)
+	} else {
+		log.Printf("watch: %s deleted from share (no object to archive)", name)
+	}
+	w.mu.Lock()
+	delete(w.state.Files, name)
+	saveWatchState(w.stateFile, w.state)
+	w.mu.Unlock()
+}
+
+func (w *syncWatcher) setState(name string, e watchEntry) {
+	w.mu.Lock()
+	w.state.Files[name] = e
+	saveWatchState(w.stateFile, w.state)
+	w.mu.Unlock()
+}
+
+func (w *syncWatcher) clearInFlight(name string) {
+	w.mu.Lock()
+	delete(w.inFlight, name)
+	w.mu.Unlock()
+}
+
+func runTransfer(ctx context.Context, c client.Client, name string, info os.FileInfo, sha string) (TransferResult, error) {
 	wfID := fmt.Sprintf("transfer-%s-%d-%d", name, info.ModTime().Unix(), info.Size())
 	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID: wfID, TaskQueue: OrchestrationTaskQueue,
-	}, TransferWorkflow, TransferInput{Filename: name})
+	}, TransferWorkflow, TransferInput{
+		Filename:    name,
+		KnownSHA256: sha, KnownSize: info.Size(), KnownModUnix: info.ModTime().Unix(),
+	})
 	if err != nil {
 		return TransferResult{}, err
 	}
@@ -949,6 +1254,23 @@ func runArchive(ctx context.Context, c client.Client, name string) (TransferResu
 	return res, nil
 }
 
+func runReconcile(ctx context.Context, c client.Client, keys []string) (map[string]int64, error) {
+	wfID := fmt.Sprintf("reconcile-%d", time.Now().UnixNano())
+	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID: wfID, TaskQueue: OrchestrationTaskQueue,
+		// Don't wedge the watcher if no orchestrator is polling yet.
+		WorkflowExecutionTimeout: 5 * time.Minute,
+	}, ReconcileWorkflow, ReconcileInput{Keys: keys})
+	if err != nil {
+		return nil, err
+	}
+	var res ReconcileResult
+	if err := run.Get(ctx, &res); err != nil {
+		return nil, err
+	}
+	return res.Objects, nil
+}
+
 func loadWatchState(path string) *watchState {
 	s := &watchState{Files: map[string]watchEntry{}}
 	data, err := os.ReadFile(path)
@@ -958,10 +1280,10 @@ func loadWatchState(path string) *watchState {
 	if err := json.Unmarshal(data, s); err != nil || s.Files == nil {
 		return &watchState{Files: map[string]watchEntry{}}
 	}
-	// Do NOT trust "uploaded" across restarts. Re-verify against the store on
-	// startup, so anything that is missing after a reset/drift gets re-uploaded.
-	// mtime/size/sha are kept so unchanged, still-present files are confirmed
-	// cheaply (one HEAD each) without re-uploading.
+	// Do NOT trust "uploaded" across restarts. The startup reconcile re-verifies
+	// everything against the store with one listing, so anything missing after
+	// a reset/drift gets re-uploaded. mtime/size/sha are kept so unchanged,
+	// still-present files are confirmed without re-hashing or re-uploading.
 	for name, e := range s.Files {
 		e.Uploaded = false
 		e.FailCount = 0
@@ -1013,11 +1335,52 @@ func hashFile(path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
+	return hashFrom(f)
+}
+
+func hashFrom(r io.Reader) (string, error) {
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, r); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// heartbeatReader records an activity heartbeat every few seconds while a long
+// read (hash or upload) streams, so Temporal detects a dead agent within the
+// HeartbeatTimeout instead of waiting out the full StartToCloseTimeout.
+type heartbeatReader struct {
+	ctx  context.Context
+	r    io.Reader
+	n    int64
+	last time.Time
+}
+
+func (h *heartbeatReader) Read(p []byte) (int, error) {
+	n, err := h.r.Read(p)
+	h.n += int64(n)
+	if now := time.Now(); now.Sub(h.last) >= 5*time.Second {
+		h.last = now
+		activity.RecordHeartbeat(h.ctx, h.n)
+	}
+	return n, err
+}
+
+func isNotFound(err error) bool {
+	var nf *types.NotFound
+	var nsk *types.NoSuchKey
+	return errors.As(err, &nf) || errors.As(err, &nsk)
+}
+
+// metadataSHA256 finds the "sha256" user-metadata entry; SDKs and stores do
+// not agree on the key casing they return, so scan tolerantly.
+func metadataSHA256(md map[string]string) string {
+	for k, v := range md {
+		if strings.EqualFold(k, "sha256") {
+			return v
+		}
+	}
+	return ""
 }
 
 func defaultStateFile() string {
