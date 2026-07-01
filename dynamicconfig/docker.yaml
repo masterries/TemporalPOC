@@ -1,0 +1,8 @@
+# Temporal server dynamic config.
+#
+# Enable worker heartbeats so the Temporal Web UI shows live workers (the
+# "Workers" view / per-task-queue pollers with worker identity + last seen).
+# Heartbeats are sent by the workers over their existing OUTBOUND connection to
+# the Temporal frontend; the server never connects back to a worker.
+frontend.workerHeartbeatsEnabled:
+  - value: true

@@ -1,0 +1,6 @@
+# The image only needs the Go module under worker/. Keep the rest out of the
+# build context so unrelated edits do not bust the build cache.
+*
+!worker
+worker/worker
+worker/worker.exe

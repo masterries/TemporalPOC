@@ -1,0 +1,270 @@
+name: temporal-transfer-poc
+
+# Central, Temporal-orchestrated file-transfer pipeline with capability-isolated
+# workers. Routing between workers is done purely with Temporal task queues; the
+# access split is structural and visible below: the fileshare worker has the
+# share mount + MinIO credentials and NO DATABASE_URL, while the database worker
+# has DATABASE_URL and NO share mount or MinIO credentials.
+#
+# All values default inline (${VAR:-default}) so `docker compose up` works with
+# zero setup. Override any of them in a local .env (see .env.example).
+
+services:
+  # ---------------------------------------------------------------------------
+  # Temporal's own persistence. Separate from the application database below.
+  # ---------------------------------------------------------------------------
+  temporal-postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${TEMPORAL_POSTGRES_USER:-temporal}
+      POSTGRES_PASSWORD: ${TEMPORAL_POSTGRES_PASSWORD:-temporal}
+    volumes:
+      - temporal-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${TEMPORAL_POSTGRES_USER:-temporal}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Temporal server. auto-setup creates the schema AND the "default" namespace
+  # on first boot, so the stack needs zero manual setup.
+  # ---------------------------------------------------------------------------
+  temporal:
+    image: temporalio/auto-setup:1.29.7
+    depends_on:
+      temporal-postgres:
+        condition: service_healthy
+    environment:
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=${TEMPORAL_POSTGRES_USER:-temporal}
+      - POSTGRES_PWD=${TEMPORAL_POSTGRES_PASSWORD:-temporal}
+      - POSTGRES_SEEDS=temporal-postgres
+      - DYNAMIC_CONFIG_FILE_PATH=config/dynamicconfig/docker.yaml
+    volumes:
+      - ./dynamicconfig:/etc/temporal/config/dynamicconfig:ro
+    ports:
+      - "7233:7233"
+    healthcheck:
+      # Succeeds only once the frontend is up AND the default namespace exists.
+      # auto-setup binds the frontend to the container's network IP (not
+      # loopback), so the healthcheck addresses it by its service name.
+      test: ["CMD", "temporal", "workflow", "list", "--namespace", "default", "--address", "temporal:7233"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 40s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Temporal Web UI (observability): http://localhost:8080
+  # ---------------------------------------------------------------------------
+  temporal-ui:
+    image: temporalio/ui:2.51.1
+    depends_on:
+      temporal:
+        condition: service_healthy
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - TEMPORAL_CORS_ORIGINS=http://localhost:8080
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # MinIO: S3-compatible object store. API :9000, console :9001.
+  # ---------------------------------------------------------------------------
+  minio:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 10s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # One-shot: wait for MinIO, then create both buckets, then exit 0.
+  # ---------------------------------------------------------------------------
+  minio-init:
+    image: minio/mc:RELEASE.2025-08-13T08-35-41Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      S3_ACTIVE_BUCKET: ${S3_ACTIVE_BUCKET:-transfers-active}
+      S3_ARCHIVE_BUCKET: ${S3_ARCHIVE_BUCKET:-transfers-archive}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc ready local
+        mc mb --ignore-existing "local/$$S3_ACTIVE_BUCKET"
+        mc mb --ignore-existing "local/$$S3_ARCHIVE_BUCKET"
+        mc version enable "local/$$S3_ACTIVE_BUCKET"
+        mc version enable "local/$$S3_ARCHIVE_BUCKET"
+        echo "buckets ready (versioned): $$S3_ACTIVE_BUCKET, $$S3_ARCHIVE_BUCKET"
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Application metadata database. SEPARATE from Temporal's persistence.
+  # schema.sql runs automatically on first init.
+  # ---------------------------------------------------------------------------
+  app-postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${APP_POSTGRES_USER:-appuser}
+      POSTGRES_PASSWORD: ${APP_POSTGRES_PASSWORD:-apppass}
+      POSTGRES_DB: ${APP_POSTGRES_DB:-filetransfers}
+    volumes:
+      - app-pgdata:/var/lib/postgresql/data
+      - ./init/app-postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${APP_POSTGRES_USER:-appuser} -d ${APP_POSTGRES_DB:-filetransfers}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # pgweb: a web UI to browse the application database. http://localhost:8081
+  # (read/query the file_transfers table). Ops tool, not part of the pipeline.
+  # ---------------------------------------------------------------------------
+  pgweb:
+    image: sosedoff/pgweb:0.16.2
+    depends_on:
+      app-postgres:
+        condition: service_healthy
+    environment:
+      - DATABASE_URL=postgres://${APP_POSTGRES_USER:-appuser}:${APP_POSTGRES_PASSWORD:-apppass}@app-postgres:5432/${APP_POSTGRES_DB:-filetransfers}?sslmode=disable
+    ports:
+      - "8081:8081"
+    restart: unless-stopped
+
+  # ===========================================================================
+  # Capability-isolated workers. Same image, different --role and different
+  # access. The access split is intentionally visible here.
+  # ===========================================================================
+
+  # FILE-SHARE worker: share mount ONLY. Talks to Temporal only -- NO MinIO
+  # credentials, NO DATABASE_URL. This is the role you would run natively on a
+  # Windows host: it reads the file and computes its SHA256, and (with --watch)
+  # auto-starts a workflow per new file, moving it to ./incoming/processed after.
+  # The mount is read-write so the watcher can move processed/failed files.
+  worker-fileshare:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: temporal-transfer-poc-worker
+    command: ["--role=fileshare", "--watch"]
+    depends_on:
+      temporal:
+        condition: service_healthy
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - SHARE_DIR=/incoming
+      - WATCH_INTERVAL=${WATCH_INTERVAL:-3s}
+      - RECONCILE_INTERVAL=${RECONCILE_INTERVAL:-1h}
+      - WATCHER_STATE_FILE=/state/watcher-state.json
+      # How THIS worker reaches the object store for the direct upload. It holds
+      # NO credentials -- it only PUTs to a short-lived presigned URL. On the
+      # Docker network that is the minio service; a native Windows agent uses the
+      # published address (e.g. http://localhost:9000).
+      - S3_PUBLIC_ENDPOINT=${S3_PUBLIC_ENDPOINT:-http://minio:9000}
+    volumes:
+      - ./incoming:/incoming
+      - watcher-state:/state          # sync state kept out of the share
+    restart: unless-stopped
+
+  # UPLOAD worker: MinIO credentials ONLY. NO share mount, NO DATABASE_URL. It
+  # re-hashes the content it receives (the independent integrity check), uploads
+  # to MinIO, reads it back, and also runs the failure-notification activity.
+  worker-upload:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: temporal-transfer-poc-worker
+    command: ["--role=upload"]
+    depends_on:
+      temporal:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - S3_ENDPOINT=http://minio:9000
+      - AWS_REGION=us-east-1
+      - AWS_ACCESS_KEY_ID=${MINIO_ROOT_USER:-minioadmin}
+      - AWS_SECRET_ACCESS_KEY=${MINIO_ROOT_PASSWORD:-minioadmin}
+      - S3_ACTIVE_BUCKET=${S3_ACTIVE_BUCKET:-transfers-active}
+      - S3_ARCHIVE_BUCKET=${S3_ARCHIVE_BUCKET:-transfers-archive}
+      - NOTIFY_WEBHOOK_URL=${NOTIFY_WEBHOOK_URL:-}
+    restart: unless-stopped
+
+  # DATABASE worker: DATABASE_URL only. NO share mount, NO MinIO credentials.
+  worker-database:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: temporal-transfer-poc-worker
+    command: ["--role=database"]
+    depends_on:
+      temporal:
+        condition: service_healthy
+      app-postgres:
+        condition: service_healthy
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - DATABASE_URL=postgres://${APP_POSTGRES_USER:-appuser}:${APP_POSTGRES_PASSWORD:-apppass}@app-postgres:5432/${APP_POSTGRES_DB:-filetransfers}?sslmode=disable
+    restart: unless-stopped
+
+  # ORCHESTRATOR worker: Temporal address only. No share, DB or S3 access.
+  worker-orchestrator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: temporal-transfer-poc-worker
+    command: ["--role=orchestrator"]
+    depends_on:
+      temporal:
+        condition: service_healthy
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+    restart: unless-stopped
+
+  # STARTER: one-shot client to trigger a transfer. In the "tools" profile so it
+  # does NOT start on `docker compose up`; run it manually (see README).
+  starter:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: temporal-transfer-poc-worker
+    command: ["--role=starter", "--file=sample.txt"]
+    profiles: ["tools"]
+    depends_on:
+      temporal:
+        condition: service_healthy
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+    restart: "no"
+
+volumes:
+  temporal-pgdata:
+  app-pgdata:
+  minio-data:
+  watcher-state:

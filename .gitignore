@@ -1,0 +1,28 @@
+# Local config overrides
+.env
+
+# Go build artifacts (the binary is built inside Docker; the exe is cross-compiled)
+/worker/worker
+/worker/worker.exe
+/worker/watcher.exe
+/watcher.exe
+
+# Native watcher run logs
+/watcher-native.out.log
+/watcher-native.err.log
+
+# Watcher state, if ever configured to live in the repo/share
+watcher-state.json
+.watcher-state.json
+*.watcher-state.json.tmp
+
+# Runtime share contents (files being synced). Keep the folder, not the files.
+/incoming/*
+!/incoming/.gitkeep
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
